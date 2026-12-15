@@ -1,0 +1,30 @@
+name: OmniBotCRM fleet bridge
+on:
+  pull_request:
+    paths:
+      - 'crm/**'
+      - 'alembic/**'
+      - 'requirements*.txt'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/fleet-bridge.yml'
+      - 'tests/test_fleet_status_bridge.py'
+      - 'tests/test_bot_read_api.py'
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    env:
+      SESSION_SECRET: only-for-ci-testing-not-a-production-secret
+      COOKIE_SECURE: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q tests/test_fleet_status_bridge.py tests/test_bot_read_api.py
+      - run: python -m alembic upgrade head
+        env:
+          DATABASE_URL: sqlite:///./fleet-ci.sqlite

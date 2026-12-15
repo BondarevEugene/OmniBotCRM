@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import re
 import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -14,10 +15,10 @@ from .bot_settings import setting_value, runtime_settings
 from .config_releases import latest_release, load_release
 
 router = APIRouter(prefix='/api/v1')
-TYPES = {'customer.upsert', 'customer.activity', 'order.upsert', 'payment.upsert', 'customer.consent', 'customer.blocked','lead.upsert','ticket.upsert','bot.heartbeat','bot.error','product.upsert','marketing.touch', 'scenario.enter', 'scenario.complete', 'scenario.handoff'}
+TYPES = {'customer.upsert', 'customer.activity', 'order.upsert', 'payment.upsert', 'customer.consent', 'customer.blocked','lead.upsert','ticket.upsert','bot.heartbeat','bot.fleet_heartbeat','bot.error','product.upsert','marketing.touch', 'scenario.enter', 'scenario.complete', 'scenario.handoff'}
 
 
-def authenticated_bot(request, raw=b'', config_request=False, signed_get=False):
+def authenticated_bot(request, raw=b'', config_request=False, signed_get=False, fleet_read=False):
     key = request.headers.get('X-Bot-Key', '')
     stamp = request.headers.get('X-Timestamp', '')
     try:
@@ -33,6 +34,10 @@ def authenticated_bot(request, raw=b'', config_request=False, signed_get=False):
         except RuntimeError:
             raise HTTPException(503, 'Bot key unavailable') from None
     secret = secret or request.app.state.settings.ingest_secrets.get(key)
+    if fleet_read and secret:
+        if len(secret) < 24:
+            raise HTTPException(401, 'Invalid signature')
+        secret = hmac.new(secret.encode(), f'omnifactory/fleet-read/v1:{key}'.encode(), hashlib.sha256).hexdigest()
     if signed_get:
         path = request.url.path + (('?' + request.url.query) if request.url.query else '')
         signed = stamp.encode() + b'.GET.' + path.encode('utf-8')
@@ -168,10 +173,21 @@ async def receive_event(request: Request):
     event_id = field(payload.get('event_id'), 120, True)
     data = payload['data']
     typ = payload['type']
-    external_user_id = field(data.get('external_user_id'), 100, typ not in ('bot.heartbeat', 'bot.error', 'product.upsert'))
+    external_user_id = field(data.get('external_user_id'), 100, typ not in ('bot.heartbeat', 'bot.fleet_heartbeat', 'bot.error', 'product.upsert'))
     factory = request.app.state.session_factory
     with factory() as db:
         bot = db.get(Bot, bot_id)
+        if typ == 'bot.fleet_heartbeat':
+            telegram_id = data.get('telegram_bot_id')
+            fleet = db.scalar(select(BotFleetInstance).where(BotFleetInstance.bot_id == bot.id))
+            if type(telegram_id) is not int or fleet is None or fleet.telegram_bot_id != telegram_id:
+                raise HTTPException(409, 'Telegram identity does not match fleet registration')
+            username = data.get('telegram_username')
+            if not isinstance(username, str) or re.fullmatch(r'[A-Za-z0-9_]{5,32}', username) is None:
+                raise HTTPException(422, 'Invalid Telegram bot username')
+            if re.fullmatch(r'[a-f0-9]{32}', event_id) is None:
+                raise HTTPException(422, 'Invalid fleet event id')
+            event_id = f'fleet:{telegram_id}:{username.lower()}:{event_id}'
         if db.scalar(select(IngestEvent).where(IngestEvent.bot_id == bot.id, IngestEvent.event_id == event_id)):
             return {'ok': True, 'duplicate': True}
         module_key = None
@@ -186,15 +202,15 @@ async def receive_event(request: Request):
             if not db.scalar(select(BotScenario.id).where(BotScenario.bot_id == bot.id,
                 BotScenario.key == scenario_key)):
                 raise HTTPException(422, 'Unknown scenario for this bot')
-        if typ in ('bot.heartbeat', 'bot.error', 'product.upsert'):
+        if typ in ('bot.heartbeat', 'bot.fleet_heartbeat', 'bot.error', 'product.upsert'):
             bot.last_seen_at = datetime.now(timezone.utc)
-            if typ in ('bot.heartbeat', 'bot.error'):
+            if typ in ('bot.heartbeat', 'bot.fleet_heartbeat', 'bot.error'):
                 fleet = db.scalar(select(BotFleetInstance).where(
                     BotFleetInstance.bot_id == bot.id))
                 if fleet is not None:
                     fleet.last_heartbeat_at = bot.last_seen_at
                     fleet.status = 'degraded' if typ == 'bot.error' else 'running'
-                    if typ == 'bot.heartbeat' and 'runtime_version' in data:
+                    if typ in ('bot.heartbeat', 'bot.fleet_heartbeat') and 'runtime_version' in data:
                         fleet.runtime_version = field(data['runtime_version'], 80)
             if typ == 'bot.error':
                 severity = field(data.get('severity', 'error'), 20, True)
