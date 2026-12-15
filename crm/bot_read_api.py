@@ -9,14 +9,15 @@ from sqlalchemy import func, select
 
 from .bot_settings import parse_rules
 from .ingest import authenticated_bot
-from .models import (Bot, BotIncident, BotModule, BotPaymentProvider, BotSetting,
+from .models import (Bot, BotFleetInstance, BotIncident, BotModule, BotPaymentProvider, BotSetting,
+                     BotSwarm, BotSwarmMember,
                      Identity, IngestEvent, Order, Payment, PaymentVerification)
 
 router = APIRouter(prefix='/api/v1/bots', tags=['Bot read API'])
 
 
-def scoped_bot(request, db, bot_key):
-    bot_id = authenticated_bot(request, signed_get=True)
+def scoped_bot(request, db, bot_key, *, fleet_read=False):
+    bot_id = authenticated_bot(request, signed_get=True, fleet_read=fleet_read)
     bot = db.get(Bot, bot_id)
     if not bot or bot.key != bot_key:
         raise HTTPException(404, 'Bot not found')
@@ -93,4 +94,36 @@ def settings_view(request: Request, bot_key: str):
                          for row in rows if row.key not in ('ingest_secret', 'source_database_url')],
             'payments': [{'provider': row.provider, 'enabled': row.enabled} for row in providers],
             'modules': [{'key': row.key, 'name': row.name, 'status': row.status} for row in modules],
+        })
+
+
+@router.get('/{bot_key}/fleet-status')
+def fleet_status(request: Request, bot_key: str):
+    """Only a pinned bot's verified runtime signal and group; no settings or customer records."""
+    with request.app.state.session_factory() as db:
+        bot = scoped_bot(request, db, bot_key, fleet_read=True)
+        fleet = db.scalar(select(BotFleetInstance).where(BotFleetInstance.bot_id == bot.id))
+        telegram_id = fleet.telegram_bot_id if fleet else None
+        observed = None
+        username = None
+        if telegram_id is not None:
+            last_event = db.execute(select(IngestEvent.created_at, IngestEvent.event_id).where(
+                IngestEvent.bot_id == bot.id,
+                IngestEvent.event_type == 'bot.fleet_heartbeat',
+                IngestEvent.event_id.startswith(f'fleet:{telegram_id}:', autoescape=True),
+            ).order_by(IngestEvent.id.desc()).limit(1)).first()
+            if last_event:
+                observed = last_event.created_at
+                username = last_event.event_id.split(':')[2]
+        if observed is not None and observed.tzinfo is None:
+            observed = observed.replace(tzinfo=timezone.utc)
+        group = db.scalar(select(BotSwarm.name).join(
+            BotSwarmMember, BotSwarmMember.swarm_id == BotSwarm.id,
+        ).where(BotSwarmMember.bot_id == bot.id))
+        return private_json({
+            'bot_key': bot.key,
+            'telegram_bot_id': telegram_id,
+            'telegram_username': username,
+            'last_heartbeat_at': observed.isoformat() if observed else None,
+            'swarm_name': group,
         })
